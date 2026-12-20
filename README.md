@@ -1,6 +1,6 @@
 # README
 
-This is a tiny image processing library to convert your images to Voronoi mosaic, Voronoi relief, or Warhol effect images. We used k-means clustering algorithms to determine the position of Voronoi sites and pixel groups of Warhol effect.
+This is a tiny image processing library to convert your images to Voronoi mosaic, Voronoi relief, stained glass, or Warhol effect images. We used k-means clustering algorithms to determine the position of Voronoi sites and pixel groups of Warhol effect.
 
 # How to use
 
@@ -71,6 +71,39 @@ imgrit.voronoi_relief(my_image, 250, line_color=40, height=0.02)
 ```
 
 The relief is computed as a height map. For each pixel, the library computes the exact distance to the boundary of its Voronoi region. The height rises from the boundary and becomes flat inside the region, and the lines sit in U-shaped grooves. The image is then shaded with diffuse and specular lighting based on the slope of the height map.
+
+## Stained glass
+
+Each pane takes its base color from one Voronoi site. The renderer adds
+variations in glass thickness, transmitted light and dark lead lines.
+
+```python
+from PIL import Image
+import imgrit
+
+img = Image.open("images/original.jpg")
+glass = imgrit.stained_glass(
+    img, 350, mode="color", preserve=0.8, frame="venezia", frame_colors="auto"
+)
+glass.save("stained-glass.png")
+```
+
+<img width="50%" alt="Stained glass with a Venezia frame" src="https://github.com/tsjshg/imgrit/blob/main/images/stained-glass.jpg?raw=true">
+
+Run this example from the repository root. Site placement can vary between
+runs. To reuse sites, call `imgrit.render_stained_glass(img, layout, ...)`
+with a layout or a list of `(row, column)` pairs.
+
+| Option | Default | Description |
+|---|---|---|
+| `num_regions` | `250` | Number of sites for `stained_glass`. Placement accepts the same `mode` and `random` options as `voronoi_mosaic`. |
+| `preserve` | `0.8` | Fraction of source RGB mixed into the Siena palette before lighting. Use 0 for Siena colors or 1 for source colors. |
+| `frame` | `None` | Optional `"siena"`, `"gothic"`, `"venezia"`, `"geometric"` or `"simple"` border. Frames extend the canvas without covering the panel. |
+| `frame_colors` | `"auto"` | Extract colors from the input image or use `"traditional"` for gold, blue, red and ivory. |
+| `line_width`, `line_unit` | `0.072`, `"region"` | Lead width relative to typical region size, or use `"px"` for pixels. Zero removes the lead. |
+| `texture`, `backlight` | `0.55`, `0.8` | Texture and transmitted light strengths, each from 0 to 1. |
+| `painted` | `False` | Set to `True` to blend in image detail and draw contours within panes. |
+| `seed` | `0` | Controls glass texture only. |
 
 ## Reuse a Voronoi layout
 
