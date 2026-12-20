@@ -1,7 +1,6 @@
 import logging
 from dataclasses import dataclass
 from random import sample
-from math import isclose
 
 from PIL import Image, ImageDraw
 import numpy as np
@@ -19,8 +18,6 @@ except ImportError:
     from scipy.cluster.vq import kmeans2
 
     HAVE_SKL = False
-
-ZERO_TOL = 1.0e-12
 
 # k-means for Voronoi sites is fitted on randomly subsampled pixels.
 # The fitting quality depends on the number of samples per cluster, not on
@@ -62,58 +59,63 @@ class Pixel:
         return np.array([self.x, self.y], np.int64)
 
 
-def solve(vec, p, v, on="x"):
-    """法線ベクトルvecと通る点pを受け取って、onで指定された値をもとめる
-    onがxならvはyの値で、算出されたxを返すということ。
+def _clip_line(origin, direction, x_max, y_max, start=-np.inf):
+    """Clip origin + t * direction (t >= start) to the image in (x, y)."""
+    end = np.inf
+    for pos, step, limit in zip(origin, direction, (x_max, y_max)):
+        if step == 0:
+            if not 0 <= pos <= limit:
+                return None
+            continue
+        lo, hi = sorted((-pos / step, (limit - pos) / step))
+        start = max(start, lo)
+        end = min(end, hi)
+        if start > end:
+            return None
+    return tuple(origin + end * direction), tuple(origin + start * direction)
 
-    Check vec[0] and vec[1] is not zero before using this.
-    """
-    if on == "x":
-        return p[0] - vec[1] * (v - p[1]) / vec[0]
-    return p[1] - vec[0] * (v - p[0]) / vec[1]
+
+def find_edge_point(ridge_point_pair, regions, vor, x_max=600, y_max=400, center=None):
+    """Return the visible part of an infinite Voronoi ridge in (x, y)."""
+    vertex = vor.vertices[max(ridge_point_pair)][::-1]
+    a, b = vor.points[list(regions), ::-1]
+    dx, dy = b - a
+    direction = np.array([-dy, dx])
+    # The sites' mean is inside the convex hull. The ray points away
+    # from it across the hull edge joining a and b.
+    if center is None:
+        center = vor.points.mean(axis=0)[::-1]
+    if (center - a) @ direction > 0:
+        direction = -direction
+    return _clip_line(vertex, direction, x_max, y_max, start=0)
 
 
-def find_edge_point(ridge_point_pair, regions, vor, x_max=600, y_max=400):
-    """ボロノイ領域の境界線を描くための関数(描画用)
+def _boundary_segments(sites, x_max, y_max):
+    """Yield adjacent site indices and their visible boundary in (x, y)."""
+    points = np.asarray(sites, dtype=np.float64)
+    # Lexicographic order follows the line for any collinear set.
+    unique, indices = np.unique(points, axis=0, return_index=True)
+    if len(unique) < 2:
+        return
+    dy, dx = unique[-1] - unique[0]
+    if np.all((unique - unique[0]) @ [dx, -dy] == 0):
+        direction = np.array([-dy, dx])
+        for i, j in zip(indices, indices[1:]):
+            midpoint = (points[i] + points[j])[::-1] / 2
+            yield i, j, _clip_line(midpoint, direction, x_max, y_max)
+        return
 
-    2つのボロノイ領域を分ける境界線（ボロノイ境界？）を表現する線分のうち、
-    片方のインデックスが-1のものを受け取り、画像の境界線とどこで交わるかを探してその点の座標を返す関数
-    """
-    # −1ではない方のボロノイ点の座標 (たぶん、計算しなくてもよさそう -> 先頭が常に−1？）
-    i = ridge_point_pair[1] if ridge_point_pair[0] == -1 else ridge_point_pair[0]
-    # voronoi vertex
-    # 座標を入れ換えるために配列を逆順にする
-    vv = vor.vertices[i][::-1]
-    # この点が画像の内部かどうかのチェック
-    # 画像の外のボロノイ点も含まれているため
-    if not (0 <= vv[0] <= x_max and 0 <= vv[1] <= y_max):
-        return None
-
-    # 領域のインデックスから母点の座標を取得
-    # 座標系を入れ換える
-    a = vor.points[regions[0]][::-1]
-    b = vor.points[regions[1]][::-1]
-    # 垂直2等分線の方向を表すベクトル
-    v1 = b - a
-    # explore the point across Voronoi edge and the image boundary
-    temp = []
-    if isclose(v1[0], 0.0, abs_tol=ZERO_TOL):  # parallel along with x-axis
-        temp = [(0, vv[1]), (x_max, vv[1])]
-    elif isclose(v1[1], 0.0, abs_tol=ZERO_TOL):  # parallel along with ｙ-axis
-        temp = [(vv[0], 0), (vv[0], y_max)]
-    else:  # pass the zero div check
-        for v, on in [(0, "x"), (0, "y"), (x_max, "y"), (y_max, "x")]:
-            ret_val = solve(v1, vv, v, on)
-            if on == "x" and 0 <= ret_val <= x_max:
-                # 画像の範囲に入っているｘ座標
-                temp.append((ret_val, v))
-            elif 0 <= ret_val <= y_max:
-                # 画像の範囲に入っているｙ座標
-                temp.append((v, ret_val))
-    # 制御点に近い方を返す（これでいいのか？）
-    if np.linalg.norm(temp[0] - a) < np.linalg.norm(temp[1] - a):
-        return tuple([temp[0], tuple(vv)])
-    return tuple([temp[1], tuple(vv)])
+    vor = Voronoi(points)
+    center = points.mean(axis=0)[::-1]
+    for (i, j), ridge in vor.ridge_dict.items():
+        if -1 in ridge:
+            segment = find_edge_point(ridge, (i, j), vor, x_max, y_max, center)
+            if segment is None:
+                continue
+        else:
+            # Pillow clips finite segments to the image.
+            segment = tuple(map(tuple, vor.vertices[ridge, ::-1]))
+        yield i, j, segment
 
 
 class VoronoiRegion:
@@ -210,6 +212,14 @@ class VoronoiImage:
         """todo: understand and test this 色の差を線の太さに変換する関数"""
         data = np.array([v[1] for v in boundaries]).reshape(-1, 1)
         k = len(width_dict)
+        # A single boundary cannot be split into multiple width classes.
+        levels, ranks = np.unique(data.ravel(), return_inverse=True)
+        if len(levels) <= k:
+            return [
+                [edge, width_dict[rank]]
+                for (edge, _), rank in zip(boundaries, ranks)
+            ]
+        data = data.astype(np.float64)
         if HAVE_SKL:
             kmeans = KMeans(n_clusters=k).fit(data)
             pred = kmeans.labels_
@@ -266,31 +276,13 @@ class VoronoiImage:
         if not boundary:
             self.voronoi_img = img
             return None
-        # make Voronoi diagram with SciPy function
-        vor = Voronoi(self.sites)
         draw = ImageDraw.Draw(img)
-        # to change the width of boundaries depend on the color difference
-        boundaries = []  # [[[start, end], color diff], ...]
-        for k, v in vor.ridge_dict.items():
-            if -1 in v:
-                idx = find_edge_point(v, k, vor, self.axis1, self.axis0)
-                if idx is None:
-                    continue
-            else:
-                idx = tuple([(a[1], a[0]) for a in vor.vertices[v]])
-                # 画像の外にある点が指定されても、画角に収まる線だけが描画されることが判明
-                # 画角の外側のボロノイ点と結ばれて線が描かれることもある。
-            if change_width:
-                # 中点を計算（座標を逆にするのが正しいみたい）
-                m = ((idx[0][1] + idx[1][1]) * 0.5, (idx[0][0] + idx[1][0]) * 0.5)
-                # これら2つを分ける境界線
-                res = kd_tree.query(m, k=2)
-                boundaries.append(
-                    [idx, self.regions[res[1][0]] - self.regions[res[1][1]]]
-                )
-            else:
-                boundaries.append([idx, line_width])
-        if change_width:
+        boundaries = []
+        segments = _boundary_segments(self.sites, self.axis1 - 1, self.axis0 - 1)
+        for i, j, segment in segments:
+            width = self.regions[i] - self.regions[j] if change_width else line_width
+            boundaries.append([segment, width])
+        if change_width and boundaries:
             boundaries = self._convert_boundaries(boundaries, line_width)
         for idx, width in boundaries:
             try:
@@ -298,7 +290,7 @@ class VoronoiImage:
             except (TypeError, ValueError):
                 logger.warning("failed to draw a boundary line: %r", idx)
         if with_sites:
-            for vv in vor.points:
+            for vv in self.sites:
                 draw.text((vv[1], vv[0]), "x")
         self.voronoi_img = img
 
@@ -480,7 +472,9 @@ def boundary_distance(shape, sites):
 def _shade(z, light=(-1.0, -1.0, 1.3), ambient=0.35, shininess=18):
     """diffuse shading (1.0 on a flat surface) and specular highlight of a
     height map lit from the given direction (x right, y down, z to viewer)"""
-    gy, gx = np.gradient(z)
+    # A one-pixel axis has no slope and cannot be differenced.
+    gy = np.gradient(z, axis=0) if z.shape[0] > 1 else np.zeros_like(z)
+    gx = np.gradient(z, axis=1) if z.shape[1] > 1 else np.zeros_like(z)
     normal = np.dstack([-gx, -gy, np.ones_like(z)])
     normal /= np.linalg.norm(normal, axis=2, keepdims=True)
     light = np.asarray(light, dtype=np.float64)
