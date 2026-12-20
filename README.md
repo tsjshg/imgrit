@@ -61,6 +61,35 @@ imgrit.voronoi_relief(my_image, 250, line_color=40, height=0.02)
 
 The relief is computed as a height map. For each pixel, the library computes the exact distance to the boundary of its Voronoi region. The height rises from the boundary and becomes flat inside the region, and the lines sit in U-shaped grooves. The image is then shaded with diffuse and specular lighting based on the slope of the height map.
 
+## Reuse a Voronoi layout
+
+Choose the sites once to compare styles with identical cell boundaries.
+The original `voronoi_mosaic` and `voronoi_relief` calls still work.
+
+```python
+from PIL import Image
+import imgrit
+
+img = Image.open("images/original.jpg")
+sites = imgrit.find_sites(img, 250, mode="L")
+layout = imgrit.VoronoiGeometry((img.height, img.width), sites)
+
+mosaic = imgrit.render_mosaic(img, layout, line_width=2)
+relief = imgrit.render_relief(img, layout, gloss=0.2)
+flat = imgrit.render_mosaic(img, layout, boundary=False)
+```
+
+Both renderers also accept a list of distinct integer `(row, column)` sites
+directly, for example `imgrit.render_mosaic(img, sites)`. Pass a geometry
+object to cache the region labels, boundary segments and boundary distances
+as needed. These stay in memory while the object is in use. A layout can be
+reused with another image of the same dimensions. Colors come from the image
+passed to each renderer.
+
+`find_sites` accepts the same placement options as `voronoi_mosaic`.
+With `verbose=True`, both mosaic functions return the image and the mean
+per-pixel sum of absolute RGB differences before drawing the lines.
+
 ## Performance
 
 Rough execution times by image size. `voronoi_mosaic` fits k-means on a random subsample of pixels (200 pixels per region, at least 10,000 pixels), so the number of regions has little effect on the time up to a few hundred regions. For large images, most of the time is spent on pixel-wise processing, which grows with the number of pixels.
