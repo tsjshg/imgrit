@@ -88,7 +88,7 @@ glass = imgrit.stained_glass(
 glass.save("stained-glass.png")
 ```
 
-<img width="50%" alt="Stained glass with a Venezia frame" src="images/stained-glass.png">
+<img width="50%" alt="Stained glass with a Venezia frame" src="https://github.com/tsjshg/imgrit/blob/main/images/stained-glass.jpg?raw=true">
 
 Run this example from the repository root. Site placement can vary between
 runs. To reuse sites, call `imgrit.render_stained_glass(img, layout, ...)`
