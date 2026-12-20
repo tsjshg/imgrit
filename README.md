@@ -25,6 +25,16 @@ voronoi_mosaic.save("voronoi-mosaic.png")
 
 <img width="50%" src="https://github.com/tsjshg/imgrit/blob/main/images/voronoi-mosaic.png?raw=true">
 
+Options after the number of regions are keyword-only, for example `imgrit.voronoi_mosaic(my_image, 250, line_width=2, mode="color")`. Passing them positionally still works but emits a `DeprecationWarning`.
+
+| Argument | Default | Description |
+|---|---|---|
+| `line_width` | `1` | Width of the boundary lines. A dict like `{0: 1, 1: 3, 2: 6}` changes the width with the color difference between neighboring regions. |
+| `line_unit` | `"px"` | Unit of `line_width`: `"px"` for pixels, or `"region"` for a ratio of the typical region size (see below). |
+| `mode` | `"L"` | Features used by k-means to place the sites: `"L"` uses the gray scale intensity, `"color"` uses the RGB values. The output is colored in both cases. |
+| `random` | `False` | Use randomly selected sites instead of k-means. |
+| `verbose` | `False` | Also return the mean per-pixel sum of absolute RGB differences from the input, measured before drawing the lines. |
+
 ```
 warhol_effect = imgrit.warhol_effect(my_image, 10)
 warhol_effect.save("warhol-effect.png")
@@ -43,11 +53,12 @@ voronoi_relief.save("voronoi-relief.jpg")
 
 <img width="50%" src="https://github.com/tsjshg/imgrit/blob/main/images/voronoi-relief.jpg?raw=true">
 
-You can adjust the look with the following arguments. Sizes are relative to the typical region size, which is the square root of the number of pixels divided by the number of regions. So the look stays similar for any number of regions.
+You can adjust the look with the following keyword arguments. Sizes are relative to the typical region size, which is the square root of the number of pixels divided by the number of regions. So the look stays similar for any number of regions. `mode` and `random` are the same as `voronoi_mosaic`.
 
 | Argument | Default | Description |
 |---|---|---|
 | `line_width` | `0.11` | Width of the boundary lines. `0` removes the lines. |
+| `line_unit` | `"region"` | Unit of `line_width`: `"region"` for a ratio of the typical region size, or `"px"` for pixels. |
 | `line_color` | `(115, 115, 115)` | Color of the lines as `(R, G, B)`. An `int` gives a gray level. |
 | `height` | `0.04` | Height of the raised regions. `0` makes them flat. |
 | `groove` | `0.04` | Depth of the grooves under the lines. |
@@ -63,32 +74,26 @@ The relief is computed as a height map. For each pixel, the library computes the
 
 ## Reuse a Voronoi layout
 
-Choose the sites once to compare styles with identical cell boundaries.
-The original `voronoi_mosaic` and `voronoi_relief` calls still work.
+Placing the sites with k-means takes most of the time. You can place them once and render several styles with identical region boundaries.
 
 ```python
-from PIL import Image
-import imgrit
+sites = imgrit.find_sites(my_image, 250)
+layout = imgrit.VoronoiLayout((my_image.height, my_image.width), sites)
 
-img = Image.open("images/original.jpg")
-sites = imgrit.find_sites(img, 250, mode="L")
-layout = imgrit.VoronoiGeometry((img.height, img.width), sites)
-
-mosaic = imgrit.render_mosaic(img, layout, line_width=2)
-relief = imgrit.render_relief(img, layout, gloss=0.2)
-flat = imgrit.render_mosaic(img, layout, boundary=False)
+mosaic = imgrit.render_mosaic(my_image, layout, line_width=2)
+relief = imgrit.render_relief(my_image, layout, gloss=0.2)
+flat = imgrit.render_mosaic(my_image, layout, boundary=False)
 ```
 
-Both renderers also accept a list of distinct integer `(row, column)` sites
-directly, for example `imgrit.render_mosaic(img, sites)`. Pass a geometry
-object to cache the region labels, boundary segments and boundary distances
-as needed. These stay in memory while the object is in use. A layout can be
-reused with another image of the same dimensions. Colors come from the image
-passed to each renderer.
+- `find_sites(img, num_regions=20, *, mode="L", random=False)` returns a list of `(row, column)` sites placed in the same way as `voronoi_mosaic`.
+- `VoronoiLayout((height, width), sites)` keeps the region of each pixel, the boundary lines and the distance to the boundary. Each is computed when first needed and kept while the object is in use.
+- `render_mosaic(img, layout, *, line_width=1, line_unit="px", boundary=True, with_sites=False, verbose=False)` and `render_relief(img, layout, *, line_width=0.11, line_unit="region", ...)` take the same options as `voronoi_mosaic` and `voronoi_relief`. All options are keyword-only.
 
-`find_sites` accepts the same placement options as `voronoi_mosaic`.
-With `verbose=True`, both mosaic functions return the image and the mean
-per-pixel sum of absolute RGB differences before drawing the lines.
+The colors come from the image passed to each renderer, so a layout can be reused with another image of the same size. The renderers also accept a list of distinct integer `(row, column)` sites in place of a layout, for example `imgrit.render_mosaic(my_image, sites)`.
+
+To use the same line width for both styles, give the same unit. For example, `line_width=0.05, line_unit="region"` draws lines at 5% of the typical region size, and `line_width=3, line_unit="px"` draws 3-pixel lines.
+
+`KMeansImage.voronoi_img` in `imgrit.imgrit` is deprecated. Use `find_sites` and `render_mosaic` instead.
 
 ## Performance
 
@@ -98,34 +103,36 @@ With scikit-learn (`pip install "imgrit[sklearn]"`):
 
 | Image size | `voronoi_mosaic`<br>20 regions (default) | `voronoi_mosaic`<br>250 regions | `voronoi_mosaic`<br>1000 regions | `warhol_effect`<br>5 colors (default) | `warhol_effect`<br>10 colors |
 |---|---|---|---|---|---|
-| 0.5 MP (800×600) | 0.6 s | 1.0 s | 8.7 s | 0.4 s | 0.5 s |
-| 1.9 MP (1600×1200) | 2.5 s | 3.0 s | 10 s | 1.6 s | 2.1 s |
-| 7.7 MP (3200×2400) | 9.7 s | 10 s | 18 s | 6.0 s | 7.4 s |
-| 12.2 MP (4032×3024) | 16 s | 17 s | 25 s | 9.9 s | 12 s |
+| 0.5 MP (800×600) | 0.2 s | 0.6 s | 5.3 s | 0.4 s | 0.3 s |
+| 1.9 MP (1600×1200) | 1.0 s | 1.4 s | 5.2 s | 1.6 s | 1.5 s |
+| 7.7 MP (3200×2400) | 4.0 s | 4.6 s | 9.3 s | 5.5 s | 5.8 s |
+| 12.2 MP (4032×3024) | 6.2 s | 7.2 s | 12 s | 9.0 s | 10 s |
 
 Without scikit-learn (SciPy's k-means is used):
 
 | Image size | `voronoi_mosaic`<br>20 regions (default) | `voronoi_mosaic`<br>250 regions | `voronoi_mosaic`<br>1000 regions | `warhol_effect`<br>5 colors (default) | `warhol_effect`<br>10 colors |
 |---|---|---|---|---|---|
-| 0.5 MP (800×600) | 0.6 s | 2.8 s | 147 s | 0.4 s | 0.5 s |
-| 1.9 MP (1600×1200) | 2.5 s | 5.0 s | 149 s | 1.7 s | 2.0 s |
-| 7.7 MP (3200×2400) | 10 s | 13 s | 163 s | 7.1 s | 8.3 s |
-| 12.2 MP (4032×3024) | 16 s | 18 s | 163 s | 11 s | 13 s |
+| 0.5 MP (800×600) | 0.2 s | 2.5 s | 146 s | 0.4 s | 0.5 s |
+| 1.9 MP (1600×1200) | 0.9 s | 3.3 s | 146 s | 1.6 s | 1.9 s |
+| 7.7 MP (3200×2400) | 3.6 s | 6.5 s | 151 s | 6.7 s | 8.2 s |
+| 12.2 MP (4032×3024) | 6.0 s | 9.3 s | 158 s | 11 s | 13 s |
 
-SciPy's k-means becomes very slow with many regions, so installing scikit-learn is recommended if you use more than a few hundred regions. Peak memory usage was about 4 GB for a 12 MP image.
+SciPy's k-means becomes very slow with many regions, so installing scikit-learn is recommended if you use more than a few hundred regions.
 
 `voronoi_relief` places the regions in the same way as `voronoi_mosaic`:
 
 | Image size | 20 regions (default)<br>with scikit-learn | 250 regions<br>with scikit-learn | 1000 regions<br>with scikit-learn | 20 regions (default)<br>without scikit-learn | 250 regions<br>without scikit-learn | 1000 regions<br>without scikit-learn |
 |---|---|---|---|---|---|---|
-| 0.5 MP (800×600) | 0.5 s | 1.0 s | 8.6 s | 0.4 s | 2.8 s | 149 s |
-| 1.9 MP (1600×1200) | 1.9 s | 2.5 s | 11 s | 1.8 s | 4.5 s | 152 s |
-| 7.7 MP (3200×2400) | 7.4 s | 8.7 s | 16 s | 7.2 s | 10 s | 157 s |
-| 12.2 MP (4032×3024) | 11 s | 13 s | 23 s | 13 s | 15 s | 160 s |
+| 0.5 MP (800×600) | 0.5 s | 0.8 s | 5.1 s | 0.4 s | 2.7 s | 144 s |
+| 1.9 MP (1600×1200) | 1.8 s | 2.2 s | 7.0 s | 1.6 s | 4.2 s | 149 s |
+| 7.7 MP (3200×2400) | 7.2 s | 8.2 s | 13 s | 6.5 s | 9.8 s | 155 s |
+| 12.2 MP (4032×3024) | 12 s | 13 s | 19 s | 12 s | 15 s | 166 s |
 
-Peak memory usage was also about 4 GB for a 12 MP image.
+Peak memory usage for a 12 MP image was 2 to 2.7 GB for any of the functions.
 
-Measurement environment: Mac mini (Apple M4, 10 cores, 24 GB memory), macOS 15.7, Python 3.14.7, NumPy 2.5.3, SciPy 1.18.1, Pillow 12.3.0, scikit-learn 1.9.1. `voronoi_relief` was measured later on the same machine with NumPy 2.5.4 and Pillow 13.0.0. Each value is a single run on `images/original.jpg` resized to the given size. Times vary with your machine and the input image, so please use them as a rough guide.
+To make both a mosaic and a relief from the same image, [reusing the layout](#reuse-a-voronoi-layout) places the sites only once. For a 12 MP image with 250 regions, it took 12 s instead of 19 s for calling `voronoi_mosaic` and `voronoi_relief` separately (peak memory about 3.2 GB in both cases).
+
+Measurement environment: Mac mini (Apple M4, 10 cores, 24 GB memory), macOS 15.8, Python 3.14.7, NumPy 2.5.5, SciPy 1.18.1, Pillow 13.0.0, scikit-learn 1.10.0. Each value is a single run on `images/original.jpg` resized to the given size. Times vary with your machine and the input image, so please use them as a rough guide.
 
 
 ## OpenSea

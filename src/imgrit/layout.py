@@ -1,4 +1,4 @@
-"""Image-independent Voronoi geometry. Site coordinates are (row, column)."""
+"""Image-independent Voronoi layouts. Site coordinates are (row, column)."""
 
 from dataclasses import dataclass
 from functools import cached_property
@@ -8,7 +8,7 @@ from scipy.spatial import Delaunay, KDTree, QhullError, Voronoi
 
 
 @dataclass(frozen=True, eq=False)
-class VoronoiGeometry:
+class VoronoiLayout:
     """Reusable partition for images of shape (height, width).
 
     Sites are distinct integer (row, column) pairs. Computed arrays are
@@ -36,6 +36,12 @@ class VoronoiGeometry:
         sites.setflags(write=False)
         object.__setattr__(self, "shape", shape)
         object.__setattr__(self, "sites", sites)
+
+    @property
+    def region_size(self):
+        """Typical region size in pixels: sqrt(number of pixels / number of sites)."""
+        h, w = self.shape
+        return float(np.sqrt(h * w / len(self.sites)))
 
     @cached_property
     def labels(self):
@@ -141,8 +147,8 @@ def _voronoi_neighbors(sites):
 
 
 def boundary_distance(shape, sites):
-    geometry = VoronoiGeometry(shape, sites)
-    return geometry.labels, geometry.distances
+    layout = VoronoiLayout(shape, sites)
+    return layout.labels, layout.distances
 
 
 def _boundary_distances(labels, sites):

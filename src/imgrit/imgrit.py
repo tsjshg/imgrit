@@ -1,4 +1,6 @@
+import functools
 import logging
+import warnings
 from dataclasses import dataclass
 from random import sample
 
@@ -6,7 +8,7 @@ from PIL import Image, ImageDraw
 import numpy as np
 from scipy import ndimage
 
-from .geometry import VoronoiGeometry, boundary_distance, find_edge_point
+from .layout import VoronoiLayout, boundary_distance, find_edge_point  # noqa: F401
 
 # kmeans is the bottleneck of this library.
 # For Voronoi sites it is fitted on subsampled pixels (see subsample_for_kmeans).
@@ -86,26 +88,49 @@ def _convert_boundaries(boundaries, width_dict):
     return boundaries
 
 
-def _render_mosaic(array, geometry, line_width, verbose, boundary, with_sites):
-    sites = geometry.sites
+LINE_UNITS = ("px", "region")
+
+
+def _line_width_px(width, unit, layout):
+    """line width in pixels; `unit` is "px" or "region" (relative to the
+    typical region size of the layout)"""
+    if unit not in LINE_UNITS:
+        raise ValueError(f"line_unit must be one of {LINE_UNITS}, got {unit!r}")
+    return width * layout.region_size if unit == "region" else width
+
+
+def _draw_width(width_px):
+    """Pillow line width: a positive width draws at least one pixel"""
+    return max(1, int(round(width_px))) if width_px > 0 else 0
+
+
+def _render_mosaic(array, layout, line_width, line_unit, verbose, boundary, with_sites):
+    sites = layout.sites
     colors = array[sites[:, 0], sites[:, 1]]
-    pixels = colors[geometry.labels]
+    pixels = colors[layout.labels]
     if verbose:
         # Preserve the original error metric, measured before drawing lines.
-        error = np.abs(pixels.astype(np.int16) - array).sum() / geometry.labels.size
+        error = np.abs(pixels.astype(np.int16) - array).sum() / layout.labels.size
     img = Image.fromarray(pixels)
     if boundary:
         draw = ImageDraw.Draw(img)
         if isinstance(line_width, dict):
+            widths = {
+                k: _draw_width(_line_width_px(v, line_unit, layout))
+                for k, v in line_width.items()
+            }
             colors = colors.astype(np.int16)
             edges = [
                 [segment, np.abs(colors[i] - colors[j]).sum()]
-                for i, j, segment in geometry.segments
+                for i, j, segment in layout.segments
             ]
-            boundaries = _convert_boundaries(edges, line_width) if edges else []
+            boundaries = _convert_boundaries(edges, widths) if edges else []
         else:
-            boundaries = [(segment, line_width) for _, _, segment in geometry.segments]
+            width = _draw_width(_line_width_px(line_width, line_unit, layout))
+            boundaries = [(segment, width) for _, _, segment in layout.segments]
         for segment, width in boundaries:
+            if width == 0:
+                continue
             try:
                 draw.line(segment, fill=(0, 0, 0), width=width)
             except (TypeError, ValueError):
@@ -217,14 +242,14 @@ class VoronoiImage:
             if dict is given like {0:1, 1:5, 2:10} line width are changed based on the color differences between neighbor Voronoit regions
         Returns: None
         """
-        geometry = VoronoiGeometry((self.axis0, self.axis1), self.sites)
+        layout = VoronoiLayout((self.axis0, self.axis1), self.sites)
         self.voronoi_img, self.error = _render_mosaic(
-            self.img_array, geometry, line_width, True, boundary, with_sites
+            self.img_array, layout, line_width, "px", True, boundary, with_sites
         )
         # Only the legacy class exposes per-pixel followers.
         self.regions = [VoronoiRegion(s, self.img_array[tuple(s)]) for s in self.sites]
-        for (row, col), index in zip(self.grid_array, geometry.labels.flat):
-            y, x = geometry.sites[index]
+        for (row, col), index in zip(self.grid_array, layout.labels.flat):
+            y, x = layout.sites[index]
             if row != y or col != x:
                 self.regions[index].append(Pixel(row, col, np.hypot(row - y, col - x)))
 
@@ -271,6 +296,13 @@ class KMeansImage:
         mode="color",
         random=False,
     ):
+        """Deprecated: use imgrit.find_sites and imgrit.render_mosaic."""
+        warnings.warn(
+            "KMeansImage.voronoi_img is deprecated and will be removed in a future "
+            "version; use imgrit.find_sites and imgrit.render_mosaic instead",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         sites = self.find_sites(num_sites, mode=mode, random=random)
         self.voronoi_img_instance = VoronoiImage(self.img, sites)
         self.voronoi_img_instance.create_Voronoi_image(
@@ -387,18 +419,19 @@ def relief_image(
     img_array: RGB image as a NumPy array (height, width, 3)
     sites: list of (row, col)
     """
-    geometry = VoronoiGeometry(img_array.shape[:2], sites)
+    layout = VoronoiLayout(img_array.shape[:2], sites)
     return _render_relief(
-        img_array, geometry, line_width, line_color, height, groove, gloss
+        img_array, layout, line_width, "region", line_color, height, groove, gloss
     )
 
 
-def _render_relief(img_array, geometry, line_width, line_color, height, groove, gloss):
-    h, w = geometry.shape
-    sites = geometry.sites
-    label, dist = geometry.labels, geometry.distances
-    size = np.sqrt(h * w / len(sites))
-    half_line = 0.5 * line_width * size
+def _render_relief(
+    img_array, layout, line_width, line_unit, line_color, height, groove, gloss
+):
+    sites = layout.sites
+    label, dist = layout.labels, layout.distances
+    size = layout.region_size
+    half_line = 0.5 * _line_width_px(line_width, line_unit, layout)
     colors = img_array[sites[:, 0], sites[:, 1]].astype(np.float32) / 255
     base = colors[label]
 
@@ -426,8 +459,47 @@ def _render_relief(img_array, geometry, line_width, line_color, height, groove, 
     return Image.fromarray((np.clip(out, 0, 1) * 255).round().astype(np.uint8))
 
 
-def find_sites(img, num_regions=20, mode="L", random=False):
-    """Return a list of (row, column) sites using the original placement algorithm."""
+def _accept_positional_options(*names):
+    """Keep old positional calls working: options after num_regions are
+    keyword-only, but passing them positionally only emits a DeprecationWarning."""
+
+    def decorate(func):
+        @functools.wraps(func)
+        def wrapper(img, num_regions=20, *args, **kwargs):
+            if len(args) > len(names):
+                raise TypeError(
+                    f"{func.__name__}() takes at most {len(names) + 2} "
+                    f"positional arguments ({len(args) + 2} given)"
+                )
+            if args:
+                passed = names[: len(args)]
+                warnings.warn(
+                    f"passing {', '.join(passed)} to {func.__name__}() positionally "
+                    "is deprecated; use keyword arguments",
+                    DeprecationWarning,
+                    stacklevel=2,
+                )
+                for name, value in zip(passed, args):
+                    if name in kwargs:
+                        raise TypeError(
+                            f"{func.__name__}() got multiple values for argument {name!r}"
+                        )
+                    kwargs[name] = value
+            return func(img, num_regions, **kwargs)
+
+        return wrapper
+
+    return decorate
+
+
+def find_sites(img, num_regions=20, *, mode="L", random=False):
+    """Return a list of (row, column) sites placed like voronoi_mosaic does.
+
+    img: str (file path) or PIL.Image instance
+    num_regions: int (default=20)
+    mode: 'L' or 'color' (see voronoi_mosaic)
+    random: boolean. if true, pick random pixels instead of k-means
+    """
     return _place_sites(img, num_regions, mode, random)[1]
 
 
@@ -437,46 +509,84 @@ def _place_sites(img, num_regions, mode, random):
     return km.img, km.find_sites(num_regions, mode=mode, random=random)
 
 
-def _render_input(img, geometry):
+def _render_input(img, layout):
     if isinstance(img, str):
         with Image.open(img) as opened:
-            return _render_input(opened, geometry)
+            return _render_input(opened, layout)
     shape = (img.height, img.width)
-    if not isinstance(geometry, VoronoiGeometry):
-        geometry = VoronoiGeometry(shape, geometry)
-    if geometry.shape != shape:
-        raise ValueError("geometry shape must match the image height and width")
-    return np.asarray(img.convert("RGB") if img.mode != "RGB" else img), geometry
+    if not isinstance(layout, VoronoiLayout):
+        layout = VoronoiLayout(shape, layout)
+    if layout.shape != shape:
+        raise ValueError("layout shape must match the image height and width")
+    return np.asarray(img.convert("RGB") if img.mode != "RGB" else img), layout
 
 
 def render_mosaic(
-    img, geometry, line_width=1, verbose=False, *, boundary=True, with_sites=False
+    img,
+    layout,
+    *,
+    line_width=1,
+    line_unit="px",
+    boundary=True,
+    with_sites=False,
+    verbose=False,
 ):
-    """Render a geometry or explicit sites without fitting the image again."""
-    array, geometry = _render_input(img, geometry)
-    return _render_mosaic(array, geometry, line_width, verbose, boundary, with_sites)
+    """Render a Voronoi mosaic from a layout without placing the sites again.
+
+    img: str (file path) or PIL.Image instance
+    layout: VoronoiLayout, or a list of distinct integer (row, column) sites
+    line_width: number or dict (default=1)
+        width of the boundary lines. a dict like {0: 1, 1: 3, 2: 6} changes
+        the width with the color difference between neighboring regions.
+    line_unit: 'px' (default) or 'region'
+        'px' gives line_width in pixels. 'region' gives it relative to the
+        typical region size sqrt(number of pixels / number of regions).
+    boundary: boolean (default=True). draw the boundary lines
+    with_sites: boolean (default=False). put 'x' on the sites
+    verbose: boolean (default=False)
+        if true, also return the mean per-pixel sum of absolute RGB
+        differences from the input, measured before drawing the lines
+    """
+    array, layout = _render_input(img, layout)
+    return _render_mosaic(
+        array, layout, line_width, line_unit, verbose, boundary, with_sites
+    )
 
 
 def render_relief(
     img,
-    geometry,
+    layout,
+    *,
     line_width=0.11,
+    line_unit="region",
     line_color=(115, 115, 115),
     height=0.04,
     groove=0.04,
     gloss=0.12,
 ):
-    """Shade a geometry or explicit sites using the voronoi_relief options."""
-    array, geometry = _render_input(img, geometry)
-    return _render_relief(array, geometry, line_width, line_color, height, groove, gloss)
+    """Render a Voronoi relief from a layout without placing the sites again.
+
+    img: str (file path) or PIL.Image instance
+    layout: VoronoiLayout, or a list of distinct integer (row, column) sites
+    The other arguments are the same as voronoi_relief.
+    """
+    array, layout = _render_input(img, layout)
+    return _render_relief(
+        array, layout, line_width, line_unit, line_color, height, groove, gloss
+    )
 
 
+@_accept_positional_options(
+    "mode", "random", "line_width", "line_color", "height", "groove", "gloss"
+)
 def voronoi_relief(
     img,
     num_regions=20,
+    *,
     mode="L",
     random=False,
     line_width=0.11,
+    line_unit="region",
     line_color=(115, 115, 115),
     height=0.04,
     groove=0.04,
@@ -488,13 +598,16 @@ def voronoi_relief(
     img: str (file path) or PIL.Image instance
     num_regions: int (default=20)
         number of regions.
+    The other arguments are keyword-only.
     mode: 'L' or 'color'
         features used by k-means to place the Voronoi sites (see voronoi_mosaic).
     random: boolean
         if true, use randomly selected sites instead of k-means (default False)
     line_width: float (default=0.11)
-        width of the boundary lines relative to the typical region size
-        sqrt(number of pixels / num_regions). 0 removes the lines.
+        width of the boundary lines. 0 removes the lines.
+    line_unit: 'region' (default) or 'px'
+        'region' gives line_width relative to the typical region size
+        sqrt(number of pixels / num_regions). 'px' gives it in pixels.
     line_color: int or (R, G, B) (default=(115, 115, 115))
         color of the boundary lines. an int gives a gray level.
     height: float (default=0.04)
@@ -506,19 +619,41 @@ def voronoi_relief(
         strength of the specular highlights.
     """
     img, sites = _place_sites(img, num_regions, mode, random)
-    return render_relief(img, sites, line_width, line_color, height, groove, gloss)
+    return render_relief(
+        img,
+        sites,
+        line_width=line_width,
+        line_unit=line_unit,
+        line_color=line_color,
+        height=height,
+        groove=groove,
+        gloss=gloss,
+    )
 
 
+@_accept_positional_options("line_width", "mode", "random", "verbose")
 def voronoi_mosaic(
-    img, num_regions=20, line_width=1, mode="L", random=False, verbose=False
+    img,
+    num_regions=20,
+    *,
+    line_width=1,
+    line_unit="px",
+    mode="L",
+    random=False,
+    verbose=False,
 ):
     """create Voronoi mosaic art from your input image.
 
     img: str (file path) or PIL.Image instance
     num_regions: int (default=20)
         number of regions. larger value may take few minutes to convert the images.
-    line_width: int (default=1)
-        line width for Voronoi boundaries
+    The other arguments are keyword-only.
+    line_width: number or dict (default=1)
+        line width for Voronoi boundaries. a dict like {0: 1, 1: 3, 2: 6}
+        changes the width with the color difference between neighboring regions.
+    line_unit: 'px' (default) or 'region'
+        'px' gives line_width in pixels. 'region' gives it relative to the
+        typical region size sqrt(number of pixels / num_regions).
     mode: 'L' or 'color'
         features used by k-means to place the Voronoi sites. 'L' (default)
         uses the gray scale intensity, 'color' uses the RGB values.
@@ -529,7 +664,9 @@ def voronoi_mosaic(
         if true, return error values difference between original image and voronoi image (for research purpose, default False)
     """
     img, sites = _place_sites(img, num_regions, mode, random)
-    return render_mosaic(img, sites, line_width, verbose)
+    return render_mosaic(
+        img, sites, line_width=line_width, line_unit=line_unit, verbose=verbose
+    )
 
 
 def warhol_effect(img, n_clusters=5):
