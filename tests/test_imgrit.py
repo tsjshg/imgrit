@@ -98,8 +98,18 @@ def test_duplicated_centroids_are_dropped(small_img):
     reach scipy's Voronoi (QhullError)."""
     # more sites than a 4x4 thumbnail can hold distinct positions for
     tiny = KMeansImage(small_img.resize((4, 4)))
-    out, _ = tiny.voronoi_img(10, boundary=True)
+    sites = tiny.find_sites(10, mode="color")
+    assert len(sites) == len(set(sites))
+    out = imgrit.render_mosaic(tiny.img, sites)
     assert out.size == (4, 4)
+
+
+def test_voronoi_img_is_deprecated(small_img):
+    km = KMeansImage(small_img)
+    with pytest.warns(DeprecationWarning, match="voronoi_img is deprecated"):
+        out, error = km.voronoi_img(5)
+    assert out.size == small_img.size
+    assert error >= 0
 
 
 def test_kmeans_sample_size():
